@@ -98,11 +98,11 @@ async function initialiseDatabase() {
     )
   `);
     await pool.query(`ALTER TABLE custom_code_sessions ADD COLUMN IF NOT EXISTS custom_number INTEGER`);
+    await pool.query('DROP INDEX IF EXISTS one_custom_number_per_guild');
     await pool.query(`
       WITH numbered AS (
         SELECT id, ROW_NUMBER() OVER (PARTITION BY guild_id ORDER BY id) AS number
         FROM custom_code_sessions
-        WHERE custom_number IS NULL
       )
       UPDATE custom_code_sessions AS sessions
       SET custom_number = numbered.number
@@ -110,7 +110,7 @@ async function initialiseDatabase() {
       WHERE sessions.id = numbered.id
     `);
     await pool.query(`
-    CREATE UNIQUE INDEX IF NOT EXISTS one_custom_number_per_guild
+    CREATE UNIQUE INDEX one_custom_number_per_guild
     ON custom_code_sessions (guild_id, custom_number)
   `);
     await pool.query(`
@@ -176,11 +176,12 @@ async function getSessionByCustomNumber(guildId, customNumber) {
 }
 async function createSession(guildId, game, code, creatorId) {
     if (!pool) {
-        for (const session of memorySessions) {
-            if (session.guild_id === guildId && session.active) {
-                session.active = false;
-                session.ended_at = new Date();
-            }
+        const previous = memorySessions.find(item => item.guild_id === guildId && item.active) || null;
+        const previousSnapshot = previous ? { ...previous } : null;
+        if (previous) {
+            previous.active = false;
+            previous.ended_at = new Date();
+            previous.code = null;
         }
         const customNumber = memorySessions.filter(item => item.guild_id === guildId).length + 1;
         const session = {
@@ -195,15 +196,17 @@ async function createSession(guildId, game, code, creatorId) {
             active: true,
         };
         memorySessions.push(session);
-        return session;
+        return { session, previous: previousSnapshot };
     }
     const db = await pool.connect();
     try {
         await db.query('BEGIN');
         await db.query('SELECT pg_advisory_xact_lock(hashtext($1))', [guildId]);
-        await db.query(`UPDATE custom_code_sessions
+        const previousResult = await db.query(`UPDATE custom_code_sessions
        SET active = FALSE, ended_at = NOW(), code = NULL
-       WHERE guild_id = $1 AND active = TRUE`, [guildId]);
+       WHERE guild_id = $1 AND active = TRUE
+       RETURNING id, code, ended_at`, [guildId]);
+        const previous = previousResult.rows[0] || null;
         const numberResult = await db.query(
             'SELECT COALESCE(MAX(custom_number), 0) + 1 AS next_number FROM custom_code_sessions WHERE guild_id = $1',
             [guildId]
@@ -213,7 +216,7 @@ async function createSession(guildId, game, code, creatorId) {
        VALUES ($1, $2, $3, $4, $5)
        RETURNING id, guild_id, game, code, created_by, created_at, ended_at, active, custom_number`, [guildId, game, code, creatorId, customNumber]);
         await db.query('COMMIT');
-        return result.rows[0];
+        return { session: result.rows[0], previous };
     }
     catch (error) {
         await db.query('ROLLBACK');
@@ -223,6 +226,40 @@ async function createSession(guildId, game, code, creatorId) {
         db.release();
     }
 }
+async function rollbackSessionCreation(guildId, created) {
+    if (!created?.session) return;
+    if (!pool) {
+        const current = memorySessions.find(item => item.guild_id === guildId && String(item.id) === String(created.session.id));
+        if (current) {
+            current.active = false;
+            current.ended_at = new Date();
+            current.code = null;
+        }
+        if (created.previous) {
+            const previous = memorySessions.find(item => item.guild_id === guildId && String(item.id) === String(created.previous.id));
+            if (previous) Object.assign(previous, created.previous, { active: true, ended_at: null });
+        }
+        return;
+    }
+    const db = await pool.connect();
+    try {
+        await db.query('BEGIN');
+        await db.query('SELECT pg_advisory_xact_lock(hashtext($1))', [guildId]);
+        await db.query(`UPDATE custom_code_sessions SET active = FALSE, ended_at = NOW(), code = NULL WHERE id = $1 AND guild_id = $2`, [created.session.id, guildId]);
+        if (created.previous) {
+            await db.query(`UPDATE custom_code_sessions SET active = TRUE, ended_at = NULL, code = $2 WHERE id = $1 AND guild_id = $3`, [created.previous.id, created.previous.code, guildId]);
+        }
+        await db.query('COMMIT');
+    }
+    catch (error) {
+        await db.query('ROLLBACK').catch(() => {});
+        throw error;
+    }
+    finally {
+        db.release();
+    }
+}
+
 async function endActiveSession(guildId) {
     if (!pool) {
         const session = await getActiveSession(guildId);
@@ -239,27 +276,45 @@ async function endActiveSession(guildId) {
      RETURNING id, game, custom_number`, [guildId]);
     return result.rows[0] || null;
 }
-async function saveParticipant(sessionId, userId, discordTag, gameUsername) {
-    if (!pool) {
-        const key = `${sessionId}:${userId}`;
-        if (memoryParticipants.has(key)) return false;
-        memoryParticipants.set(key, {
-            session_id: String(sessionId),
-            user_id: userId,
-            discord_tag: discordTag,
-            game_username: gameUsername,
-            joined_at: new Date(),
-        });
-        return true;
+async function claimUnlock(sessionId, guildId, userId, discordTag, gameUsername) {
+    const db = await pool.connect();
+    try {
+        await db.query('BEGIN');
+        const sessionResult = await db.query(
+            `SELECT id, guild_id, game, code, created_by, created_at, ended_at, active, custom_number
+             FROM custom_code_sessions
+             WHERE id = $1 AND guild_id = $2
+             FOR UPDATE`,
+            [sessionId, guildId]
+        );
+        const session = sessionResult.rows[0];
+        if (!session || !session.active || !session.code) {
+            await db.query('ROLLBACK');
+            return { status: 'ended' };
+        }
+        const participantResult = await db.query(
+            `INSERT INTO custom_code_participants
+               (session_id, user_id, discord_tag, game_username)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (session_id, user_id) DO NOTHING
+             RETURNING user_id`,
+            [sessionId, userId, discordTag, gameUsername]
+        );
+        if (participantResult.rowCount !== 1) {
+            await db.query('COMMIT');
+            return { status: 'already_unlocked' };
+        }
+        await db.query('COMMIT');
+        return { status: 'ok', session };
     }
-    const result = await pool.query(`INSERT INTO custom_code_participants
-       (session_id, user_id, discord_tag, game_username)
-     VALUES ($1, $2, $3, $4)
-     ON CONFLICT (session_id, user_id) DO NOTHING
-     RETURNING user_id`, [sessionId, userId, discordTag, gameUsername]);
-    return result.rowCount === 1;
+    catch (error) {
+        await db.query('ROLLBACK').catch(() => {});
+        throw error;
+    }
+    finally {
+        db.release();
+    }
 }
-
 async function getParticipants(sessionId, searchText = '') {
     if (!pool) {
         let rows = [...memoryParticipants.values()].filter(row => String(row.session_id) === String(sessionId));
@@ -306,7 +361,12 @@ async function requireWhitelisted(interaction, settings) {
     }
     return true;
 }
-function buildAnnouncement(game, sessionId) {
+function buildAnnouncement(session) {
+    if (!session || !session.id || !session.custom_number || !session.game || !session.code) {
+        throw new Error('The custom session data is incomplete; no announcement was sent.');
+    }
+    const game = session.game;
+    const sessionId = session.id;
     const isFortnite = game === 'fortnite';
     const embed = new EmbedBuilder()
         .setColor(isFortnite ? 0x5865F2 : 0x2E8B57)
@@ -323,23 +383,25 @@ function buildAnnouncement(game, sessionId) {
         .setStyle(ButtonStyle.Primary));
     return { embeds: [embed], components: [row] };
 }
-async function publishSession(guild, settings, session) {
+async function getAnnouncementChannel(guild, settings) {
     const channel = await guild.channels.fetch(settings.channel_id).catch(() => null);
-    if (!channel || !channel.isTextBased()) {
-        throw new Error('The configured codes channel could not be found.');
+    if (!channel || !channel.isTextBased() || typeof channel.send !== 'function') {
+        throw new Error('The configured codes channel could not be found or is not a text channel.');
     }
     const me = guild.members.me || await guild.members.fetchMe();
     if (!channel.permissionsFor(me)?.has(['ViewChannel', 'SendMessages', 'EmbedLinks'])) {
         throw new Error('I need View Channel, Send Messages, and Embed Links permissions in the configured codes channel.');
     }
-    await channel.send(buildAnnouncement(session.game, session.id));
+    return channel;
+}
+async function publishSession(channel, session) {
+    await channel.send(buildAnnouncement(session));
 }
 function buildInfoEmbed(session, participants, searchText) {
     const gameLabel = session.game === 'fortnite' ? 'Fortnite' : 'Minecraft';
     const ended = !session.active;
     const lines = participants.slice(0, 20).map((person, index) => {
         const nameLabel = session.game === 'fortnite' ? 'Fortnite' : 'Minecraft';
-        const when = new Date(person.joined_at).toLocaleString('en-GB', { timeZone: 'UTC' });
         return `**${index + 1}.** <@${person.user_id}> — **${nameLabel}:** ${escapeMarkdown(person.game_username)}\n   <t:${Math.floor(new Date(person.joined_at).getTime() / 1000)}:R> · \`${person.user_id}\``;
     });
     const embed = new EmbedBuilder()
@@ -411,14 +473,17 @@ async function beginCodeCreation(interaction, settings, code) {
             .setStyle(ButtonStyle.Secondary));
         return interaction.editReply({ embeds: [embed], components: [row] });
     }
+    let created = null;
     try {
-        const session = await createSession(interaction.guildId, settings.game, code, interaction.user.id);
-        await publishSession(interaction.guild, settings, session);
-        return interaction.editReply(`Your ${settings.game === 'fortnite' ? 'Fortnite' : 'Minecraft'} code announcement has been posted in <#${settings.channel_id}>. The code itself was not included in the public announcement.`);
+        const channel = await getAnnouncementChannel(interaction.guild, settings);
+        created = await createSession(interaction.guildId, settings.game, code, interaction.user.id);
+        await publishSession(channel, created.session);
+        const session = created.session;
+        return interaction.editReply(`Your ${settings.game === 'fortnite' ? 'Fortnite' : 'Minecraft'} Custom **#${session.custom_number}** announcement has been posted in <#${settings.channel_id}>. The code itself was not included in the public announcement.`);
     }
     catch (error) {
         console.error('Could not publish new code session:', error);
-        await endActiveSession(interaction.guildId);
+        if (created) await rollbackSessionCreation(interaction.guildId, created).catch(rollbackError => console.error('Could not restore previous custom:', rollbackError));
         return interaction.editReply(`I couldn't publish the announcement: ${error.message}`);
     }
 }
@@ -471,10 +536,13 @@ client.on('interactionCreate', async (interaction) => {
                 if (!settings || !hasWhitelistedRole(interaction.member, settings)) {
                     return interaction.editReply({ content: 'Your whitelisted role or server setup has changed. No code was replaced.', embeds: [], components: [] });
                 }
-                await interaction.editReply({ content: 'Publishing the new session…', embeds: [], components: [] });
-                const session = await createSession(pending.guildId, pending.game, pending.code, interaction.user.id);
+                await interaction.editReply({ content: 'Publishing the new custom…', embeds: [], components: [] });
+                let created = null;
                 try {
-                    await publishSession(interaction.guild, settings, session);
+                    const channel = await getAnnouncementChannel(interaction.guild, settings);
+                    created = await createSession(pending.guildId, pending.game, pending.code, interaction.user.id);
+                    const session = created.session;
+                    await publishSession(channel, session);
                     return interaction.followUp({
                         content: `New custom **#${session.custom_number}** posted in <#${settings.channel_id}>. The previous session has been archived.`,
                         ephemeral: true,
@@ -482,7 +550,7 @@ client.on('interactionCreate', async (interaction) => {
                 }
                 catch (error) {
                     console.error('Code announcement error:', error);
-                    await endActiveSession(pending.guildId);
+                    if (created) await rollbackSessionCreation(pending.guildId, created).catch(rollbackError => console.error('Could not restore previous custom:', rollbackError));
                     return interaction.followUp({ content: `The session could not be posted: ${error.message}`, ephemeral: true });
                 }
             }
@@ -506,18 +574,21 @@ client.on('interactionCreate', async (interaction) => {
         }
         if (interaction.isModalSubmit() && interaction.customId.startsWith('unlock_modal:')) {
             const sessionId = interaction.customId.split(':')[1];
-            const session = await getSessionById(interaction.guildId, sessionId);
-            if (!session || !session.active || !session.code) {
-                return interaction.editReply({ content: 'This session has ended. The code is no longer available.' });
+            if (!interaction.guildId) {
+                return interaction.editReply({ content: 'This unlock can only be used inside the server where it was posted.' });
             }
             const gameUsername = interaction.fields.getTextInputValue('game_username').trim();
             if (!gameUsername || /[\r\n]/.test(gameUsername)) {
                 return interaction.editReply({ content: 'Please enter a valid in-game username.' });
             }
-            const unlocked = await saveParticipant(session.id, interaction.user.id, interaction.user.tag, gameUsername);
-            if (!unlocked) {
+            const claim = await claimUnlock(sessionId, interaction.guildId, interaction.user.id, interaction.user.tag, gameUsername);
+            if (claim.status === 'ended') {
+                return interaction.editReply({ content: 'This custom has ended. The code is no longer available.' });
+            }
+            if (claim.status === 'already_unlocked') {
                 return interaction.editReply({ content: 'You have already unlocked this custom. The code can only be viewed once per person, and it cannot be shown again.' });
             }
+            const session = claim.session;
             const gameName = session.game === 'fortnite' ? 'Fortnite custom key' : 'Minecraft server address / join details';
             const embed = new EmbedBuilder()
                 .setColor(0x22C55E)
@@ -581,11 +652,13 @@ client.on('interactionCreate', async (interaction) => {
     catch (error) {
         console.error('Interaction error:', error);
         const response = { content: 'Something went wrong while processing that command. Please try again or contact a server administrator.', ephemeral: true };
-        if (interaction.deferred || interaction.replied) {
-            await interaction.followUp(response).catch(() => { });
-        }
-        else {
-            await interaction.reply(response).catch(() => { });
+        if (interaction.isRepliable?.()) {
+            if (interaction.deferred || interaction.replied) {
+                await interaction.followUp({ content: response.content, ephemeral: true }).catch(() => { });
+            }
+            else {
+                await interaction.reply(response).catch(() => { });
+            }
         }
     }
 });
