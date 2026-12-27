@@ -256,25 +256,20 @@ function hasWhitelistedRole(member, settings) {
     const roleIds = Array.isArray(settings.whitelist_role_ids)
         ? settings.whitelist_role_ids
         : [];
-    return roleIds.some(roleId => member.roles.cache.has(roleId));
+    const roles = member?.roles;
+    return roleIds.some(roleId => roles?.cache?.has(roleId) || (Array.isArray(roles) && roles.includes(roleId))); 
 }
 async function requireSetup(interaction) {
     const settings = await getSettings(interaction.guildId);
     if (!settings) {
-        await interaction.reply({
-            content: 'This server has not configured the code system yet. An administrator must run `/setup` first.',
-            ephemeral: true,
-        });
+        await interaction.editReply({ content: 'This server has not configured the code system yet. An administrator must run `/setup` first.' });
         return null;
     }
     return settings;
 }
 async function requireWhitelisted(interaction, settings) {
     if (!hasWhitelistedRole(interaction.member, settings)) {
-        await interaction.reply({
-            content: 'You do not have a whitelisted role for managing custom codes.',
-            ephemeral: true,
-        });
+        await interaction.editReply({ content: 'You do not have a whitelisted role for managing custom codes.' });
         return false;
     }
     return true;
@@ -329,7 +324,7 @@ function escapeMarkdown(value) {
 }
 async function handleSetup(interaction) {
     if (!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
-        return interaction.reply({ content: 'Only server administrators can run `/setup`.', ephemeral: true });
+        return interaction.editReply({ content: 'Only server administrators can run `/setup`.' });
     }
     const game = interaction.options.getString('game', true);
     const channel = interaction.options.getChannel('channel', true);
@@ -343,9 +338,8 @@ async function handleSetup(interaction) {
     const botMember = interaction.guild.members.me || await interaction.guild.members.fetchMe();
     const permissions = channel.permissionsFor(botMember);
     if (!permissions?.has(['ViewChannel', 'SendMessages', 'EmbedLinks'])) {
-        return interaction.reply({
-            content: `I cannot post in ${channel}. Give me **View Channel**, **Send Messages**, and **Embed Links** there, then run ` / setup ` again.`,
-            ephemeral: true,
+        return interaction.editReply({
+            content: `I cannot post in ${channel}. Give me **View Channel**, **Send Messages**, and **Embed Links** there, then run \`/setup\` again.`,
         });
     }
     await saveSettings(interaction.guildId, game, channel.id, roleIds);
@@ -357,7 +351,7 @@ async function handleSetup(interaction) {
         .addFields({ name: 'Main game', value: game === 'fortnite' ? 'Fortnite' : 'Minecraft', inline: true }, { name: 'Codes channel', value: `<#${channel.id}>`, inline: true }, { name: 'Whitelisted roles', value: roleList })
         .setFooter({ text: 'Only administrators can change this setup.' })
         .setTimestamp();
-    return interaction.reply({ embeds: [embed], ephemeral: true });
+    return interaction.editReply({ embeds: [embed] });
 }
 async function beginCodeCreation(interaction, settings, code) {
     const previous = await getActiveSession(interaction.guildId);
@@ -383,9 +377,8 @@ async function beginCodeCreation(interaction, settings, code) {
             .setCustomId(`codechange_no:${confirmationId}`)
             .setLabel('Cancel')
             .setStyle(ButtonStyle.Secondary));
-        return interaction.reply({ embeds: [embed], components: [row], ephemeral: true });
+        return interaction.editReply({ embeds: [embed], components: [row] });
     }
-    await interaction.deferReply({ ephemeral: true });
     try {
         const session = await createSession(interaction.guildId, settings.game, code, interaction.user.id);
         await publishSession(interaction.guild, settings, session);
@@ -397,13 +390,17 @@ async function beginCodeCreation(interaction, settings, code) {
         return interaction.editReply(`I couldn't publish the announcement: ${error.message}`);
     }
 }
+let startupReady;
 client.once('ready', async () => {
     console.log(`Logged in as ${client.user.tag}`);
     try {
+        startupReady = (async () => {
         await initialiseDatabase();
         const rest = new REST({ version: '10' }).setToken(TOKEN);
         await rest.put(Routes.applicationCommands(CLIENT_ID), { body: commands });
         console.log('Registered custom-code slash commands.');
+        })();
+        await startupReady;
     }
     catch (error) {
         console.error('Startup / command registration error:', error);
@@ -411,28 +408,38 @@ client.once('ready', async () => {
 });
 client.on('interactionCreate', async (interaction) => {
     try {
+        if (interaction.isChatInputCommand()) {
+            await interaction.deferReply({ ephemeral: true });
+            if (startupReady) await startupReady;
+        }
+        if (interaction.isModalSubmit() && interaction.customId.startsWith('unlock_modal:')) {
+            await interaction.deferReply({ ephemeral: true });
+            if (startupReady) await startupReady;
+        }
         if (interaction.isButton()) {
             const id = interaction.customId;
             if (id.startsWith('codechange_yes:') || id.startsWith('codechange_no:')) {
+                await interaction.deferUpdate();
+                if (startupReady) await startupReady;
                 const [action, ...rest] = id.split(':');
                 const confirmationId = rest.join(':');
                 const pending = pendingCodeChanges.get(confirmationId);
                 if (!pending || pending.expiresAt < Date.now()) {
                     pendingCodeChanges.delete(confirmationId);
-                    return interaction.reply({ content: 'This confirmation has expired. Run `/code` again.', ephemeral: true });
+                    return interaction.editReply({ content: 'This confirmation has expired. Run `/code` again.', embeds: [], components: [] });
                 }
                 if (pending.userId !== interaction.user.id) {
-                    return interaction.reply({ content: 'Only the person who started this code change can confirm it.', ephemeral: true });
+                    return interaction.followUp({ content: 'Only the person who started this code change can confirm it.', ephemeral: true });
                 }
                 pendingCodeChanges.delete(confirmationId);
                 if (action === 'codechange_no') {
-                    return interaction.update({ content: 'Code replacement cancelled. The current session is unchanged.', embeds: [], components: [] });
+                    return interaction.editReply({ content: 'Code replacement cancelled. The current session is unchanged.', embeds: [], components: [] });
                 }
                 const settings = await getSettings(pending.guildId);
                 if (!settings || !hasWhitelistedRole(interaction.member, settings)) {
-                    return interaction.update({ content: 'Your whitelisted role or server setup has changed. No code was replaced.', embeds: [], components: [] });
+                    return interaction.editReply({ content: 'Your whitelisted role or server setup has changed. No code was replaced.', embeds: [], components: [] });
                 }
-                await interaction.update({ content: 'Publishing the new session…', embeds: [], components: [] });
+                await interaction.editReply({ content: 'Publishing the new session…', embeds: [], components: [] });
                 const session = await createSession(pending.guildId, pending.game, pending.code, interaction.user.id);
                 try {
                     await publishSession(interaction.guild, settings, session);
@@ -449,17 +456,13 @@ client.on('interactionCreate', async (interaction) => {
             }
             if (id.startsWith('unlock_code:')) {
                 const sessionId = id.split(':')[1];
-                const session = await getSessionById(interaction.guildId, sessionId);
-                if (!session || !session.active || !session.code) {
-                    return interaction.reply({ content: 'This code session has ended or been replaced.', ephemeral: true });
-                }
                 const modal = new ModalBuilder()
                     .setCustomId(`unlock_modal:${sessionId}`)
-                    .setTitle(session.game === 'fortnite' ? 'Unlock Fortnite Custom' : 'Join Minecraft Server');
+                    .setTitle('Unlock Game Session');
                 const usernameInput = new TextInputBuilder()
                     .setCustomId('game_username')
-                    .setLabel(session.game === 'fortnite' ? 'Your Fortnite username' : 'Your Minecraft username')
-                    .setPlaceholder(session.game === 'fortnite' ? 'Enter your Epic display name' : 'Enter your Minecraft username')
+                    .setLabel('Your in-game username')
+                    .setPlaceholder('Enter your Fortnite or Minecraft username')
                     .setStyle(TextInputStyle.Short)
                     .setMinLength(2)
                     .setMaxLength(32)
@@ -473,11 +476,11 @@ client.on('interactionCreate', async (interaction) => {
             const sessionId = interaction.customId.split(':')[1];
             const session = await getSessionById(interaction.guildId, sessionId);
             if (!session || !session.active || !session.code) {
-                return interaction.reply({ content: 'This session has ended. The code is no longer available.', ephemeral: true });
+                return interaction.editReply({ content: 'This session has ended. The code is no longer available.' });
             }
             const gameUsername = interaction.fields.getTextInputValue('game_username').trim();
             if (!gameUsername || /[\r\n]/.test(gameUsername)) {
-                return interaction.reply({ content: 'Please enter a valid in-game username.', ephemeral: true });
+                return interaction.editReply({ content: 'Please enter a valid in-game username.' });
             }
             await saveParticipant(session.id, interaction.user.id, interaction.user.tag, gameUsername);
             const gameName = session.game === 'fortnite' ? 'Fortnite custom key' : 'Minecraft server address / join details';
@@ -488,7 +491,7 @@ client.on('interactionCreate', async (interaction) => {
                 .addFields({ name: 'Discord account', value: `${interaction.user.tag}\n\`${interaction.user.id}\``, inline: true }, { name: session.game === 'fortnite' ? 'Fortnite username' : 'Minecraft username', value: gameUsername, inline: true })
                 .setFooter({ text: 'This response is private. Do not share another player’s personal information.' })
                 .setTimestamp();
-            return interaction.reply({ embeds: [embed], ephemeral: true });
+            return interaction.editReply({ embeds: [embed] });
         }
         if (!interaction.isChatInputCommand())
             return;
@@ -496,7 +499,7 @@ client.on('interactionCreate', async (interaction) => {
         if (commandName === 'setup')
             return handleSetup(interaction);
         if (!interaction.guildId || !interaction.guild) {
-            return interaction.reply({ content: 'This command can only be used inside a server.', ephemeral: true });
+            return interaction.editReply({ content: 'This command can only be used inside a server.' });
         }
         const settings = await requireSetup(interaction);
         if (!settings)
@@ -506,7 +509,7 @@ client.on('interactionCreate', async (interaction) => {
                 return;
             const code = interaction.options.getString('code', true).trim();
             if (!code)
-                return interaction.reply({ content: 'Please provide a valid code or server address.', ephemeral: true });
+                return interaction.editReply({ content: 'Please provide a valid code or server address.' });
             return beginCodeCreation(interaction, settings, code);
         }
         if (commandName === 'wipecode') {
@@ -514,11 +517,10 @@ client.on('interactionCreate', async (interaction) => {
                 return;
             const ended = await endActiveSession(interaction.guildId);
             if (!ended) {
-                return interaction.reply({ content: 'There is no active code to wipe.', ephemeral: true });
+                return interaction.editReply({ content: 'There is no active code to wipe.' });
             }
-            return interaction.reply({
+            return interaction.editReply({
                 content: `Active session **#${ended.id}** has been ended. Its code is no longer available to unlock. Its participant documentation remains archived for authorised review.`,
-                ephemeral: true,
             });
         }
         if (commandName === 'viewcodeinfo') {
@@ -530,16 +532,15 @@ client.on('interactionCreate', async (interaction) => {
                 ? await getSessionById(interaction.guildId, requestedSession)
                 : await getActiveSession(interaction.guildId);
             if (!session) {
-                return interaction.reply({
+                return interaction.editReply({
                     content: requestedSession
                         ? 'I could not find that session ID in this server.'
                         : 'There is no active session. Supply a session ID to view an archived session.',
-                    ephemeral: true,
                 });
             }
             const participants = await getParticipants(session.id, searchText);
             const embed = buildInfoEmbed(session, participants, searchText);
-            return interaction.reply({ embeds: [embed], ephemeral: true });
+            return interaction.editReply({ embeds: [embed] });
         }
     }
     catch (error) {
