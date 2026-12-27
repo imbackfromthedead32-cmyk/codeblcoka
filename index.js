@@ -155,7 +155,7 @@ async function saveSettings(guildId, game, channelId, roleIds) {
 async function getActiveSession(guildId) {
     if (!pool)
         return memorySessions.find(session => session.guild_id === guildId && session.active) || null;
-    const result = await pool.query(`SELECT id, guild_id, game, code, created_by, created_at, ended_at, active
+    const result = await pool.query(`SELECT id, guild_id, game, code, created_by, created_at, ended_at, active, custom_number
      FROM custom_code_sessions WHERE guild_id = $1 AND active = TRUE
      ORDER BY created_at DESC LIMIT 1`, [guildId]);
     return result.rows[0] || null;
@@ -163,7 +163,7 @@ async function getActiveSession(guildId) {
 async function getSessionById(guildId, sessionId) {
     if (!pool)
         return memorySessions.find(session => session.guild_id === guildId && String(session.id) === String(sessionId)) || null;
-    const result = await pool.query(`SELECT id, guild_id, game, code, created_by, created_at, ended_at, active
+    const result = await pool.query(`SELECT id, guild_id, game, code, created_by, created_at, ended_at, active, custom_number
      FROM custom_code_sessions WHERE guild_id = $1 AND id = $2`, [guildId, sessionId]);
     return result.rows[0] || null;
 }
@@ -200,9 +200,15 @@ async function createSession(guildId, game, code, creatorId) {
     const db = await pool.connect();
     try {
         await db.query('BEGIN');
+        await db.query('SELECT pg_advisory_xact_lock(hashtext($1))', [guildId]);
         await db.query(`UPDATE custom_code_sessions
        SET active = FALSE, ended_at = NOW(), code = NULL
        WHERE guild_id = $1 AND active = TRUE`, [guildId]);
+        const numberResult = await db.query(
+            'SELECT COALESCE(MAX(custom_number), 0) + 1 AS next_number FROM custom_code_sessions WHERE guild_id = $1',
+            [guildId]
+        );
+        const customNumber = Number(numberResult.rows[0].next_number);
         const result = await db.query(`INSERT INTO custom_code_sessions (guild_id, game, code, created_by, custom_number)
        VALUES ($1, $2, $3, $4, $5)
        RETURNING id, guild_id, game, code, created_by, created_at, ended_at, active, custom_number`, [guildId, game, code, creatorId, customNumber]);
