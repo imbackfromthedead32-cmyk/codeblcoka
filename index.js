@@ -67,7 +67,7 @@ const commands = [
         .setRequired(false)
         .setMaxLength(100))
         .addStringOption(option => option.setName('session')
-        .setDescription('Session ID (optional; defaults to the active session)')
+        .setDescription('Custom number (optional; e.g. 1 for Custom #1)')
         .setRequired(false)
         .setMaxLength(20)),
 ].map(command => command.toJSON());
@@ -96,6 +96,22 @@ async function initialiseDatabase() {
       ended_at TIMESTAMPTZ,
       active BOOLEAN NOT NULL DEFAULT TRUE
     )
+  `);
+    await pool.query(`ALTER TABLE custom_code_sessions ADD COLUMN IF NOT EXISTS custom_number INTEGER`);
+    await pool.query(`
+      WITH numbered AS (
+        SELECT id, ROW_NUMBER() OVER (PARTITION BY guild_id ORDER BY id) AS number
+        FROM custom_code_sessions
+        WHERE custom_number IS NULL
+      )
+      UPDATE custom_code_sessions AS sessions
+      SET custom_number = numbered.number
+      FROM numbered
+      WHERE sessions.id = numbered.id
+    `);
+    await pool.query(`
+    CREATE UNIQUE INDEX IF NOT EXISTS one_custom_number_per_guild
+    ON custom_code_sessions (guild_id, custom_number)
   `);
     await pool.query(`
     CREATE UNIQUE INDEX IF NOT EXISTS one_active_custom_code_per_guild
@@ -151,6 +167,13 @@ async function getSessionById(guildId, sessionId) {
      FROM custom_code_sessions WHERE guild_id = $1 AND id = $2`, [guildId, sessionId]);
     return result.rows[0] || null;
 }
+async function getSessionByCustomNumber(guildId, customNumber) {
+    const result = await pool.query(
+        'SELECT id, guild_id, game, code, created_by, created_at, ended_at, active, custom_number FROM custom_code_sessions WHERE guild_id = $1 AND custom_number = $2',
+        [guildId, customNumber]
+    );
+    return result.rows[0] || null;
+}
 async function createSession(guildId, game, code, creatorId) {
     if (!pool) {
         for (const session of memorySessions) {
@@ -159,8 +182,10 @@ async function createSession(guildId, game, code, creatorId) {
                 session.ended_at = new Date();
             }
         }
+        const customNumber = memorySessions.filter(item => item.guild_id === guildId).length + 1;
         const session = {
             id: String(++memorySessionCounter),
+            custom_number: customNumber,
             guild_id: guildId,
             game,
             code,
@@ -178,9 +203,9 @@ async function createSession(guildId, game, code, creatorId) {
         await db.query(`UPDATE custom_code_sessions
        SET active = FALSE, ended_at = NOW(), code = NULL
        WHERE guild_id = $1 AND active = TRUE`, [guildId]);
-        const result = await db.query(`INSERT INTO custom_code_sessions (guild_id, game, code, created_by)
-       VALUES ($1, $2, $3, $4)
-       RETURNING id, guild_id, game, code, created_by, created_at, ended_at, active`, [guildId, game, code, creatorId]);
+        const result = await db.query(`INSERT INTO custom_code_sessions (guild_id, game, code, created_by, custom_number)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id, guild_id, game, code, created_by, created_at, ended_at, active, custom_number`, [guildId, game, code, creatorId, customNumber]);
         await db.query('COMMIT');
         return result.rows[0];
     }
@@ -205,12 +230,13 @@ async function endActiveSession(guildId) {
     const result = await pool.query(`UPDATE custom_code_sessions
      SET active = FALSE, ended_at = NOW(), code = NULL
      WHERE guild_id = $1 AND active = TRUE
-     RETURNING id, game`, [guildId]);
+     RETURNING id, game, custom_number`, [guildId]);
     return result.rows[0] || null;
 }
 async function saveParticipant(sessionId, userId, discordTag, gameUsername) {
     if (!pool) {
         const key = `${sessionId}:${userId}`;
+        if (memoryParticipants.has(key)) return false;
         memoryParticipants.set(key, {
             session_id: String(sessionId),
             user_id: userId,
@@ -218,16 +244,16 @@ async function saveParticipant(sessionId, userId, discordTag, gameUsername) {
             game_username: gameUsername,
             joined_at: new Date(),
         });
-        return;
+        return true;
     }
-    await pool.query(`INSERT INTO custom_code_participants
+    const result = await pool.query(`INSERT INTO custom_code_participants
        (session_id, user_id, discord_tag, game_username)
      VALUES ($1, $2, $3, $4)
-     ON CONFLICT (session_id, user_id) DO UPDATE SET
-       discord_tag = EXCLUDED.discord_tag,
-       game_username = EXCLUDED.game_username,
-       joined_at = NOW()`, [sessionId, userId, discordTag, gameUsername]);
+     ON CONFLICT (session_id, user_id) DO NOTHING
+     RETURNING user_id`, [sessionId, userId, discordTag, gameUsername]);
+    return result.rowCount === 1;
 }
+
 async function getParticipants(sessionId, searchText = '') {
     if (!pool) {
         let rows = [...memoryParticipants.values()].filter(row => String(row.session_id) === String(sessionId));
@@ -280,14 +306,14 @@ function buildAnnouncement(game, sessionId) {
         .setColor(isFortnite ? 0x5865F2 : 0x2E8B57)
         .setTitle(isFortnite ? 'Fortnite Custom' : 'Minecraft Server')
         .setDescription(isFortnite
-        ? 'A Fortnite custom is now being hosted! To join, please click the button below and you will be shown the code privately.\n\nBy clicking the button, you consent to having your Discord username and Fortnite username documented for moderation and review of reports about disruptive behaviour. Please keep your Fortnite username at hand.'
-        : 'A Minecraft server session is now being hosted! To join, please click the button below and you will be shown the server address and join details privately.\n\nBy clicking the button, you consent to having your Discord username and Minecraft username documented for moderation and session administration. Please keep your Minecraft username at hand.')
-        .addFields({ name: 'Session', value: `#${sessionId}`, inline: true }, { name: 'Game', value: isFortnite ? 'Fortnite' : 'Minecraft', inline: true })
+        ? 'A Fortnite custom is now being hosted! To join, please click the button below and you will be shown the code privately.\n\nBy clicking the button, you will need to give some information to access the code. Please keep your Fortnite username at hand!'
+        : 'A Minecraft server session is now being hosted! To join, please click the button below and you will be shown the server address and join details privately.\n\nBy clicking the button, you will need to give some information to access the server. Please keep your Minecraft username at hand!')
+        .addFields({ name: 'Custom', value: `#${session.custom_number}`, inline: true }, { name: 'Game', value: isFortnite ? 'Fortnite' : 'Minecraft', inline: true })
         .setFooter({ text: 'Your code and join details are only shown privately after unlocking.' })
         .setTimestamp();
     const row = new ActionRowBuilder().addComponents(new ButtonBuilder()
         .setCustomId(`unlock_code:${sessionId}`)
-        .setLabel('🔐 Unlock')
+        .setLabel('Unlock Code')
         .setStyle(ButtonStyle.Primary));
     return { embeds: [embed], components: [row] };
 }
@@ -312,7 +338,7 @@ function buildInfoEmbed(session, participants, searchText) {
     });
     const embed = new EmbedBuilder()
         .setColor(ended ? 0x6B7280 : 0x22C55E)
-        .setTitle(`${gameLabel} Session #${session.id} — Participant Records`)
+        .setTitle(`${gameLabel} Custom #${session.custom_number} — Participant Records`)
         .setDescription(lines.join('\n\n') || 'No participant records match this search.')
         .addFields({ name: 'Status', value: ended ? 'Archived / ended' : 'Active', inline: true }, { name: 'Participants shown', value: String(participants.length), inline: true })
         .setFooter({ text: searchText ? `Search: ${searchText}` : 'Use /viewcodeinfo search:<Discord name, ID, or game username>' })
@@ -368,7 +394,7 @@ async function beginCodeCreation(interaction, settings, code) {
         const embed = new EmbedBuilder()
             .setColor(0xF59E0B)
             .setTitle('Replace the current code?')
-            .setDescription(`A code is already active in this server.\n\nProceeding will end session **#${previous.id}**, archive its participant records, and publish a new code announcement with a fresh participant list.\n\nThe previous session will remain available through \`/viewcodeinfo\` using its session ID.\n\n**Are you sure you want to proceed?**`)
+            .setDescription(`A code is already active in this server.\n\nProceeding will end custom **#${previous.custom_number}**, archive its participant records, and publish a new code announcement with a fresh participant list.\n\nThe previous session will remain available through \`/viewcodeinfo\` using its custom number.\n\n**Are you sure you want to proceed?**`)
             .setFooter({ text: 'This confirmation expires in 2 minutes.' });
         const row = new ActionRowBuilder().addComponents(new ButtonBuilder()
             .setCustomId(`codechange_yes:${confirmationId}`)
@@ -444,7 +470,7 @@ client.on('interactionCreate', async (interaction) => {
                 try {
                     await publishSession(interaction.guild, settings, session);
                     return interaction.followUp({
-                        content: `New session **#${session.id}** posted in <#${settings.channel_id}>. The previous session has been archived.`,
+                        content: `New custom **#${session.custom_number}** posted in <#${settings.channel_id}>. The previous session has been archived.`,
                         ephemeral: true,
                     });
                 }
@@ -458,10 +484,10 @@ client.on('interactionCreate', async (interaction) => {
                 const sessionId = id.split(':')[1];
                 const modal = new ModalBuilder()
                     .setCustomId(`unlock_modal:${sessionId}`)
-                    .setTitle('Unlock Game Session');
+                    .setTitle('Enter your username');
                 const usernameInput = new TextInputBuilder()
                     .setCustomId('game_username')
-                    .setLabel('Your in-game username')
+                    .setLabel('Enter your username')
                     .setPlaceholder('Enter your Fortnite or Minecraft username')
                     .setStyle(TextInputStyle.Short)
                     .setMinLength(2)
@@ -482,12 +508,15 @@ client.on('interactionCreate', async (interaction) => {
             if (!gameUsername || /[\r\n]/.test(gameUsername)) {
                 return interaction.editReply({ content: 'Please enter a valid in-game username.' });
             }
-            await saveParticipant(session.id, interaction.user.id, interaction.user.tag, gameUsername);
+            const unlocked = await saveParticipant(session.id, interaction.user.id, interaction.user.tag, gameUsername);
+            if (!unlocked) {
+                return interaction.editReply({ content: 'You have already unlocked this custom. The code can only be viewed once per person, and it cannot be shown again.' });
+            }
             const gameName = session.game === 'fortnite' ? 'Fortnite custom key' : 'Minecraft server address / join details';
             const embed = new EmbedBuilder()
                 .setColor(0x22C55E)
-                .setTitle('Your join details')
-                .setDescription(`**${gameName}:**\n\`\`\`\n${session.code}\n\`\`\``)
+                .setTitle('Unlock Code')
+                .setDescription(`**${gameName}:**\n\`\`\`\n${session.code}\n\`\`\`\n\n**Important:** Do not close this message until you have entered the code. You can only unlock this custom once and will not be able to view the code again.`)
                 .addFields({ name: 'Discord account', value: `${interaction.user.tag}\n\`${interaction.user.id}\``, inline: true }, { name: session.game === 'fortnite' ? 'Fortnite username' : 'Minecraft username', value: gameUsername, inline: true })
                 .setFooter({ text: 'This response is private. Do not share another player’s personal information.' })
                 .setTimestamp();
@@ -520,7 +549,7 @@ client.on('interactionCreate', async (interaction) => {
                 return interaction.editReply({ content: 'There is no active code to wipe.' });
             }
             return interaction.editReply({
-                content: `Active session **#${ended.id}** has been ended. Its code is no longer available to unlock. Its participant documentation remains archived for authorised review.`,
+                content: `Active custom **#${ended.custom_number || ended.id}** has been ended. Its code is no longer available to unlock. Its participant documentation remains archived for authorised review.`,
             });
         }
         if (commandName === 'viewcodeinfo') {
@@ -529,13 +558,13 @@ client.on('interactionCreate', async (interaction) => {
             const searchText = interaction.options.getString('search') || '';
             const requestedSession = interaction.options.getString('session');
             const session = requestedSession
-                ? await getSessionById(interaction.guildId, requestedSession)
+                ? await getSessionByCustomNumber(interaction.guildId, requestedSession)
                 : await getActiveSession(interaction.guildId);
             if (!session) {
                 return interaction.editReply({
                     content: requestedSession
-                        ? 'I could not find that session ID in this server.'
-                        : 'There is no active session. Supply a session ID to view an archived session.',
+                        ? 'I could not find that custom number in this server.'
+                        : 'There is no active custom. Supply a custom number to view an archived custom.',
                 });
             }
             const participants = await getParticipants(session.id, searchText);
